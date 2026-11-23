@@ -29,6 +29,21 @@ DAY = 86400
 MAX_CHANNELS = 100
 FEED_INTERVAL = 15
 API_DAILY_BUDGET = 9500
+KEYWORDS = re.compile(r"(?<!\w)(pump\.fun|pump|coin|meme|dog|cat|named|zoo)(?!\w)", re.IGNORECASE)
+
+
+def highlighted_title(title):
+    parts = []
+    end = 0
+    matches = []
+    for match in KEYWORDS.finditer(title):
+        parts.append(discord.utils.escape_markdown(title[end:match.start()]))
+        parts.append("**" + discord.utils.escape_markdown(match.group()) + "**")
+        if match.group().lower() not in matches:
+            matches.append(match.group().lower())
+        end = match.end()
+    parts.append(discord.utils.escape_markdown(title[end:]))
+    return "".join(parts), matches
 
 
 def timestamp(value):
@@ -377,13 +392,25 @@ class Monitor:
                 else:
                     kind, event = ("short" if row["short"] else "upload"), published
                 # Old uploads discovered on startup are recorded quietly.
-                if event > cutoff and event >= row["added"] and event >= now - 7 * DAY:
+                if not self.paused() and event > cutoff and event >= row["added"] and event >= now - 7 * DAY:
                     self.sql("""
                         INSERT OR IGNORE INTO outbox(video, kind, title, event_time, queued, due)
                         VALUES (?, ?, ?, ?, ?, ?)
                     """, video_id, kind, snippet["title"], event, now, now)
                 self.sql("UPDATE videos SET due=NULL WHERE id=?", video_id)
         self.delivery_wake.set()
+
+    def paused(self):
+        row = self.sql("SELECT value FROM settings WHERE key='paused'").fetchone()
+        return bool(row and row["value"] == "1")
+
+    def set_paused(self, paused):
+        # Drop the away-period backlog, including items awaiting metadata.
+        with self.db:
+            removed = self.clear_queue()
+            self.sql("INSERT OR REPLACE INTO settings VALUES ('paused', ?)", "1" if paused else "0")
+        self.delivery_wake.set()
+        return removed
 
     def queue_cutoff(self):
         row = self.sql("SELECT value FROM settings WHERE key='queue_cutoff'").fetchone()
@@ -444,7 +471,7 @@ class Monitor:
                 WHERE o.sent IS NULL AND o.due<=?
                 ORDER BY (o.kind='live') DESC, o.queued LIMIT 1
             """, time.time()).fetchone()
-            if destination is None or row is None:
+            if self.paused() or destination is None or row is None:
                 self.delivery_wake.clear()
                 try:
                     await asyncio.wait_for(self.delivery_wake.wait(), timeout=2)
@@ -453,6 +480,7 @@ class Monitor:
                 continue
             video_id = row["video"]
             label = {"upload": "New upload", "short": "New Short", "live": "Live now"}[row["kind"]]
+            highlighted, keywords = highlighted_title(row["title"][:256])
             path = f"shorts/{video_id}" if row["kind"] == "short" else f"watch?v={video_id}"
             embed = discord.Embed(
                 title=row["title"][:256], url=f"https://www.youtube.com/{path}",
@@ -463,8 +491,14 @@ class Monitor:
             if time.time() - row["event_time"] > 120:
                 embed.set_footer(text="Delayed discovery or delivery · original event time shown")
             embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+            if keywords:
+                embed.description += "\n\n" + highlighted
+                embed.add_field(name="Keywords", value=", ".join(keywords), inline=False)
+                embed.colour = discord.Colour.gold()
             try:
                 channel = client.get_channel(destination) or await client.fetch_channel(destination)
+                if self.paused():
+                    continue
                 if row["event_time"] <= self.queue_cutoff():
                     with self.db:
                         self.sql("DELETE FROM outbox WHERE id=? AND video=?", row["id"], video_id)
@@ -560,6 +594,56 @@ def make_client(monitor, guild_id):
                 message = f"Tracking **{discord.utils.escape_markdown(item['snippet']['title'])}** ({count + 1}/{MAX_CHANNELS})."
         await interaction.followup.send(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
+    @youtube.command(name="bulk-add", description="Add up to 100 channel handles or URLs at once")
+    @app_commands.describe(channels="Paste handles, channel IDs, or URLs separated by spaces or commas")
+    async def bulk_add(interaction: discord.Interaction, channels: str):
+        entries = list(dict.fromkeys(re.split(r"[\s,]+", channels.strip())))
+        if not entries or not entries[0] or len(entries) > MAX_CHANNELS:
+            await interaction.response.send_message(
+                "Paste between 1 and 100 channel handles, IDs, or URLs.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        added = skipped = 0
+        failures = []
+        for entry in entries:
+            # Leave room for the summary before Discord's interaction token expires.
+            try:
+                items = await asyncio.wait_for(
+                    monitor.api("channels", part="snippet", **channel_filter(entry)), timeout=7
+                )
+            except (ValueError, aiohttp.ClientError, TimeoutError, RuntimeError):
+                failures.append(entry)
+                continue
+            if not items:
+                failures.append(entry)
+                continue
+            item = items[0]
+            with monitor.db:
+                if monitor.sql("SELECT 1 FROM channels WHERE id=?", item["id"]).fetchone():
+                    skipped += 1
+                elif monitor.sql("SELECT count(*) FROM channels").fetchone()[0] >= MAX_CHANNELS:
+                    failures.append(entry)
+                else:
+                    monitor.sql(
+                        "INSERT INTO channels(id, name, added) VALUES (?, ?, ?)",
+                        item["id"], item["snippet"]["title"], time.time(),
+                    )
+                    added += 1
+        total = monitor.sql("SELECT count(*) FROM channels").fetchone()[0]
+        await interaction.followup.send(
+            f"Added **{added}** · Already tracked **{skipped}** · Failed/full **{len(failures)}**"
+            f"\nTracking **{total}/{MAX_CHANNELS}** channels.",
+            ephemeral=True,
+        )
+        if failures:
+            text = "Retry these channels individually:\n" + "\n".join(failures)
+            for start in range(0, len(text), 1800):
+                await interaction.followup.send(
+                    text[start:start+1800], ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
     @youtube.command(description="Stop following a YouTube channel")
     @app_commands.describe(channel="Channel ID from /youtube list")
     async def remove(interaction: discord.Interaction, channel: str):
@@ -609,6 +693,7 @@ def make_client(monitor, guild_id):
         timing = f"{within_target}/{len(recent)} within 2 minutes" if recent else "No alerts sent yet"
         api_status = monitor.api_error or ("OK" if monitor.last_api_ok else "Waiting for first lookup")
         await interaction.response.send_message(
+            f"Alerts: **{'PAUSED' if monitor.paused() else 'ACTIVE'}**\n"
             f"Channels: **{total}/{MAX_CHANNELS}**\nPush subscriptions: **{push}/{total}**\n"
             f"Feeds reached in the last 3 min: **{feeds}/{total}**\n"
             f"Alert channel: {f'<#{destination}>' if destination else 'Unset'}\n"
@@ -620,6 +705,28 @@ def make_client(monitor, guild_id):
             f"Upload reconciliation in last hour: **{audits}/{total}**\n"
             f"API requests this Pacific day: **{used['value'] if used else 0}/{API_DAILY_BUDGET}**",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @youtube.command(description="Pause alerts and discard the backlog while you are away")
+    async def pause(interaction: discord.Interaction):
+        if monitor.paused():
+            await interaction.response.send_message("Alerts are already paused.", ephemeral=True)
+            return
+        removed = monitor.set_paused(True)
+        await interaction.response.send_message(
+            f"Alerts paused. Discarded **{removed}** pending alerts. Use /youtube resume when you return.",
+            ephemeral=True,
+        )
+
+    @youtube.command(description="Resume alerts for new events from now onward")
+    async def resume(interaction: discord.Interaction):
+        if not monitor.paused():
+            await interaction.response.send_message("Alerts are already active.", ephemeral=True)
+            return
+        monitor.set_paused(False)
+        await interaction.response.send_message(
+            "Alerts resumed for new events from now onward. Away-period alerts were skipped.",
+            ephemeral=True,
         )
 
     @youtube.command(name="clear-queue", description="Discard pending alerts and skip events from before now")
