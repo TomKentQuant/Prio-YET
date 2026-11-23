@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -25,6 +26,9 @@ CHANNEL = re.compile(r"UC[A-Za-z0-9_-]{22}")
 VIDEO = re.compile(r"[A-Za-z0-9_-]{11}")
 NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
 DAY = 86400
+MAX_CHANNELS = 100
+FEED_INTERVAL = 15
+API_DAILY_BUDGET = 9500
 
 
 def timestamp(value):
@@ -77,6 +81,18 @@ class Monitor:
             CREATE INDEX IF NOT EXISTS outbox_due ON outbox(sent, due);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
         """)
+        columns = {row["name"] for row in self.sql("PRAGMA table_info(channels)")}
+        with self.db:
+            for name, definition in (
+                ("uploads", "TEXT"), ("next_audit", "REAL DEFAULT 0"),
+                ("audit_ok", "REAL DEFAULT 0"), ("feed_failures", "INTEGER DEFAULT 0"),
+            ):
+                if name not in columns:
+                    self.sql(f"ALTER TABLE channels ADD COLUMN {name} {definition}")
+        self.api_lock = asyncio.Lock()
+        self.api_tokens = 30.0
+        self.api_refilled = time.monotonic()
+        self.api_blocked_until = 0
         self.http = session
         self.api_key = api_key
         self.public_url = public_url.rstrip("/")
@@ -90,7 +106,30 @@ class Monitor:
     def sql(self, query, *params):
         return self.db.execute(query, params)
 
+    async def reserve_api(self):
+        # Persist the Pacific-day budget so restarts cannot reset quota accounting.
+        while True:
+            async with self.api_lock:
+                now = time.time()
+                day = datetime.fromtimestamp(now, ZoneInfo("America/Los_Angeles")).date().isoformat()
+                row = self.sql("SELECT value FROM settings WHERE key='api_day'").fetchone()
+                with self.db:
+                    if row is None or row["value"] != day:
+                        self.sql("INSERT OR REPLACE INTO settings VALUES ('api_day', ?)", day)
+                        self.sql("INSERT OR REPLACE INTO settings VALUES ('api_used', '0')")
+                used = int(self.sql("SELECT value FROM settings WHERE key='api_used'").fetchone()[0])
+                clock = time.monotonic()
+                self.api_tokens = min(30, self.api_tokens + (clock-self.api_refilled) * 9400 / DAY)
+                self.api_refilled = clock
+                if used < API_DAILY_BUDGET and now >= self.api_blocked_until and self.api_tokens >= 1:
+                    self.api_tokens -= 1
+                    with self.db:
+                        self.sql("UPDATE settings SET value=? WHERE key='api_used'", str(used+1))
+                    return
+            await asyncio.sleep(1)
+
     async def api(self, resource, **params):
+        await self.reserve_api()
         async with self.http.get(
             f"https://www.googleapis.com/youtube/v3/{resource}",
             params=params, headers={"x-goog-api-key": self.api_key},
@@ -99,6 +138,13 @@ class Monitor:
             if response.status != 200:
                 errors = data.get("error", {}).get("errors", [])
                 reason = errors[0].get("reason", "") if errors else ""
+                if reason in ("quotaExceeded", "dailyLimitExceeded"):
+                    now = datetime.now(ZoneInfo("America/Los_Angeles"))
+                    from datetime import timedelta
+                    midnight = datetime.combine(
+                        now.date() + timedelta(days=1), datetime.min.time(), now.tzinfo
+                    )
+                    self.api_blocked_until = midnight.timestamp()
                 raise RuntimeError(f"YouTube API HTTP {response.status} {reason}".strip())
             return data.get("items", [])
 
@@ -184,39 +230,119 @@ class Monitor:
             LOG.warning("Push subscription request failed for %s", channel)
 
     async def feed(self, channel):
+        success = False
+        retry_after = 0
         try:
-            async with self.http.get(FEED, params={"channel_id": channel}) as response:
-                if response.status != 200:
+            async with self.http.get(
+                FEED, params={"channel_id": channel}, timeout=aiohttp.ClientTimeout(total=6)
+            ) as response:
+                if response.status == 200:
+                    self.ingest(await response.read(), "feed", channel)
+                    success = True
+                else:
+                    value = response.headers.get("Retry-After", "")
+                    retry_after = float(value) if value.isdigit() else 0
                     LOG.warning("Feed HTTP %s for %s", response.status, channel)
-                    return
-                self.ingest(await response.read(), "feed", channel)
-            with self.db:
-                self.sql("UPDATE channels SET feed_ok=? WHERE id=?", time.time(), channel)
         except (aiohttp.ClientError, TimeoutError, ValueError, SyntaxError, ElementTree.ParseError):
             LOG.warning("Feed check failed for %s", channel)
+        now = time.time()
+        with self.db:
+            if success:
+                self.sql(
+                    "UPDATE channels SET feed_ok=?, feed_failures=0, next_feed=? WHERE id=?",
+                    now, now+FEED_INTERVAL, channel,
+                )
+            else:
+                self.sql("UPDATE channels SET feed_failures=feed_failures+1 WHERE id=?", channel)
+                row = self.sql("SELECT feed_failures FROM channels WHERE id=?", channel).fetchone()
+                failures = row["feed_failures"] if row else 1
+                delay = max(retry_after, min(300, 2 ** min(failures, 8)))
+                self.sql("UPDATE channels SET next_feed=? WHERE id=?", now+delay, channel)
 
     async def discover(self):
+        queue = asyncio.Queue()
+        active = set()
+
+        async def worker():
+            while True:
+                channel = await queue.get()
+                try:
+                    await self.feed(channel)
+                finally:
+                    active.discard(channel)
+                    queue.task_done()
+
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(20):
+                workers.create_task(worker())
+            while True:
+                rows = self.sql(
+                    "SELECT id FROM channels WHERE next_feed<=? ORDER BY next_feed", time.time()
+                ).fetchall()
+                for row in rows:
+                    if row["id"] not in active:
+                        active.add(row["id"])
+                        queue.put_nowait(row["id"])
+                await asyncio.sleep(0.25)
+
+    async def subscriptions(self):
         while True:
             now = time.time()
-            feeds = self.sql(
-                "SELECT id FROM channels WHERE next_feed<=? ORDER BY next_feed LIMIT 8", now
-            ).fetchall()
-            subs = self.sql(
-                "SELECT id FROM channels WHERE next_sub<=? ORDER BY next_sub LIMIT 8", now
+            rows = self.sql(
+                "SELECT id FROM channels WHERE next_sub<=? ORDER BY next_sub LIMIT 5", now
             ).fetchall()
             with self.db:
-                for row in feeds:
-                    self.sql("UPDATE channels SET next_feed=? WHERE id=?", now + 60, row["id"])
-                for row in subs:
-                    self.sql("UPDATE channels SET next_sub=? WHERE id=?", now + 600, row["id"])
-            await asyncio.gather(
-                *(self.feed(row["id"]) for row in feeds),
-                *(self.subscribe(row["id"]) for row in subs),
-            )
+                for row in rows:
+                    self.sql("UPDATE channels SET next_sub=? WHERE id=?", now+60, row["id"])
+            await asyncio.gather(*(self.subscribe(row["id"]) for row in rows))
             await asyncio.sleep(1)
+
+    async def audit(self):
+        # Independent API reconciliation catches uploads absent from push and RSS.
+        while True:
+            row = self.sql(
+                "SELECT id, uploads FROM channels WHERE next_audit<=? ORDER BY next_audit LIMIT 1",
+                time.time(),
+            ).fetchone()
+            if row is None:
+                await asyncio.sleep(1)
+                continue
+            channel = row["id"]
+            try:
+                uploads = row["uploads"]
+                if not uploads:
+                    items = await self.api("channels", part="contentDetails", id=channel)
+                    if not items:
+                        raise RuntimeError("Channel unavailable")
+                    uploads = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+                items = await self.api(
+                    "playlistItems", part="contentDetails", playlistId=uploads, maxResults=50
+                )
+                now = time.time()
+                with self.db:
+                    for item in items:
+                        details = item["contentDetails"]
+                        video_id = details.get("videoId", "")
+                        if VIDEO.fullmatch(video_id):
+                            self.sql(
+                                "INSERT OR IGNORE INTO videos VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                video_id, channel, now, now, now+DAY, "audit", 0,
+                            )
+                    self.sql(
+                        "UPDATE channels SET uploads=?, next_audit=?, audit_ok=? WHERE id=?",
+                        uploads, now+1800, now, channel,
+                    )
+                self.wake.set()
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, KeyError) as error:
+                LOG.warning("Upload reconciliation failed for %s (%s)", channel, type(error).__name__)
+                with self.db:
+                    self.sql("UPDATE channels SET next_audit=? WHERE id=?", time.time()+60, channel)
+            # Spread 100 channels over the reconciliation interval.
+            await asyncio.sleep(18)
 
     def apply_details(self, requested, items, now):
         indexed = {item["id"]: item for item in items}
+        cutoff = self.queue_cutoff()
         with self.db:
             for video_id in requested:
                 row = self.sql("""
@@ -226,7 +352,7 @@ class Monitor:
                     continue
                 item = indexed.get(video_id)
                 if item is None:
-                    self.sql("UPDATE videos SET due=? WHERE id=?", now + 60, video_id)
+                    self.sql("UPDATE videos SET due=? WHERE id=?", now + 3, video_id)
                     continue
                 snippet = item["snippet"]
                 if snippet["channelId"] != row["channel"]:
@@ -242,22 +368,32 @@ class Monitor:
                 elif state in ("upcoming", "live") or scheduled:
                     # YouTube can expose the event before its actual start timestamp.
                     if state == "upcoming" and scheduled:
-                        due = max(now + 20, min(now + 900, scheduled - 60))
+                        due = max(now + 5, min(now + 300, scheduled - 60))
                     else:
-                        due = now + 20
+                        due = now + 5
                     expires = max(row["expires"], scheduled + DAY)
                     self.sql("UPDATE videos SET due=?, expires=? WHERE id=?", due, expires, video_id)
                     continue
                 else:
                     kind, event = ("short" if row["short"] else "upload"), published
                 # Old uploads discovered on startup are recorded quietly.
-                if event >= row["added"] and event >= now - 7 * DAY:
+                if event > cutoff and event >= row["added"] and event >= now - 7 * DAY:
                     self.sql("""
                         INSERT OR IGNORE INTO outbox(video, kind, title, event_time, queued, due)
                         VALUES (?, ?, ?, ?, ?, ?)
                     """, video_id, kind, snippet["title"], event, now, now)
                 self.sql("UPDATE videos SET due=NULL WHERE id=?", video_id)
         self.delivery_wake.set()
+
+    def queue_cutoff(self):
+        row = self.sql("SELECT value FROM settings WHERE key='queue_cutoff'").fetchone()
+        return float(row["value"]) if row else 0
+
+    def clear_queue(self):
+        with self.db:
+            self.sql("INSERT OR REPLACE INTO settings VALUES ('queue_cutoff', ?)", str(time.time()))
+            removed = self.sql("DELETE FROM outbox WHERE sent IS NULL").rowcount
+        return removed
 
     async def enrich(self):
         next_call = 0
@@ -280,14 +416,14 @@ class Monitor:
             if not ids:
                 self.wake.clear()
                 try:
-                    await asyncio.wait_for(self.wake.wait(), timeout=5)
+                    await asyncio.wait_for(self.wake.wait(), timeout=1)
                 except TimeoutError:
                     pass
                 continue
             if now < next_call:
                 await asyncio.sleep(next_call - now)
                 continue
-            next_call = now + 20
+            next_call = now + 1
             try:
                 items = await self.api("videos", part="snippet,liveStreamingDetails", id=",".join(ids))
                 self.apply_details(ids, items, time.time())
@@ -296,7 +432,7 @@ class Monitor:
             except (aiohttp.ClientError, TimeoutError, RuntimeError) as error:
                 self.api_error = str(error) if isinstance(error, RuntimeError) else type(error).__name__
                 LOG.warning("Video lookup failed: %s", self.api_error)
-                next_call = time.time() + (900 if "quota" in self.api_error.lower() else 60)
+                next_call = time.time() + (30 if "quota" in self.api_error.lower() else 2)
 
     async def deliver(self, client):
         await client.wait_until_ready()
@@ -324,13 +460,22 @@ class Monitor:
                 color=0xFF0033 if row["kind"] == "live" else 0x5865F2,
                 timestamp=datetime.fromtimestamp(row["event_time"], tz=discord.utils.utcnow().tzinfo),
             )
+            if time.time() - row["event_time"] > 120:
+                embed.set_footer(text="Delayed discovery or delivery · original event time shown")
             embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
             try:
                 channel = client.get_channel(destination) or await client.fetch_channel(destination)
+                if row["event_time"] <= self.queue_cutoff():
+                    with self.db:
+                        self.sql("DELETE FROM outbox WHERE id=? AND video=?", row["id"], video_id)
+                    continue
                 await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                 sent = time.time()
                 with self.db:
-                    self.sql("UPDATE outbox SET sent=? WHERE id=?", sent, row["id"])
+                    self.sql(
+                        "UPDATE outbox SET sent=? WHERE id=? AND video=? AND kind=?",
+                        sent, row["id"], video_id, row["kind"],
+                    )
                 LOG.info(
                     "Alert %s %s source=%s event_to_discord=%.1fs detected_to_discord=%.1fs",
                     row["kind"], video_id, row["source"], sent-row["event_time"], sent-row["found"],
@@ -339,8 +484,9 @@ class Monitor:
                 attempts = row["attempts"] + 1
                 with self.db:
                     self.sql(
-                        "UPDATE outbox SET attempts=?, due=? WHERE id=?",
-                        attempts, time.time() + min(900, 2 ** min(attempts, 10)), row["id"],
+                        "UPDATE outbox SET attempts=?, due=? WHERE id=? AND video=? AND kind=?",
+                        attempts, time.time() + min(30, 2 ** min(attempts, 5)),
+                        row["id"], video_id, row["kind"],
                     )
                 LOG.warning("Discord delivery failed for %s (%s)", video_id, type(error).__name__)
 
@@ -404,14 +550,14 @@ def make_client(monitor, guild_id):
             count = monitor.sql("SELECT count(*) FROM channels").fetchone()[0]
             if monitor.sql("SELECT 1 FROM channels WHERE id=?", item["id"]).fetchone():
                 message = "That channel is already tracked."
-            elif count >= 40:
-                message = "The watchlist is full (40 channels). Remove one first."
+            elif count >= MAX_CHANNELS:
+                message = f"The watchlist is full ({MAX_CHANNELS} channels). Remove one first."
             else:
                 monitor.sql(
                     "INSERT INTO channels(id, name, added) VALUES (?, ?, ?)",
                     item["id"], item["snippet"]["title"], time.time(),
                 )
-                message = f"Tracking **{discord.utils.escape_markdown(item['snippet']['title'])}** ({count + 1}/40)."
+                message = f"Tracking **{discord.utils.escape_markdown(item['snippet']['title'])}** ({count + 1}/{MAX_CHANNELS})."
         await interaction.followup.send(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @youtube.command(description="Stop following a YouTube channel")
@@ -427,7 +573,7 @@ def make_client(monitor, guild_id):
     @youtube.command(name="list", description="Show the tracked YouTube channels")
     async def list_channels(interaction: discord.Interaction):
         rows = monitor.sql("SELECT id, name FROM channels ORDER BY name COLLATE NOCASE").fetchall()
-        await interaction.response.send_message(f"Tracking **{len(rows)}/40** channels.", ephemeral=True)
+        await interaction.response.send_message(f"Tracking **{len(rows)}/{MAX_CHANNELS}** channels.", ephemeral=True)
         for start in range(0, len(rows), 10):
             lines = [
                 f"{discord.utils.escape_markdown(row['name'][:85])} · `{row['id']}`"
@@ -446,19 +592,42 @@ def make_client(monitor, guild_id):
         ).fetchone()
         pending = monitor.sql("SELECT count(*) FROM outbox WHERE sent IS NULL").fetchone()[0]
         recent = monitor.sql("""
-            SELECT sent-event_time AS delay FROM outbox WHERE sent IS NOT NULL ORDER BY sent DESC LIMIT 20
+            SELECT o.sent-o.event_time AS delay,
+                   o.sent-max(v.found, o.event_time) AS processing
+            FROM outbox o JOIN videos v ON v.id=o.video
+            WHERE o.sent IS NOT NULL ORDER BY o.sent DESC LIMIT 100
         """).fetchall()
         within_target = sum(row["delay"] <= 120 for row in recent)
+        under20 = sum(row["delay"] <= 20 for row in recent)
+        processing20 = sum(row["processing"] <= 20 for row in recent)
+        used = monitor.sql("SELECT value FROM settings WHERE key='api_used'").fetchone()
+        oldest = monitor.sql("SELECT min(queued) FROM outbox WHERE sent IS NULL").fetchone()[0]
+        age = int(max(0, now-oldest)) if oldest else 0
+        audits = monitor.sql("SELECT count(*) FROM channels WHERE audit_ok>?", now-3600).fetchone()[0]
+        waiting = monitor.sql("SELECT count(*) FROM videos WHERE due IS NOT NULL").fetchone()[0]
         destination = monitor.destination()
         timing = f"{within_target}/{len(recent)} within 2 minutes" if recent else "No alerts sent yet"
         api_status = monitor.api_error or ("OK" if monitor.last_api_ok else "Waiting for first lookup")
         await interaction.response.send_message(
-            f"Channels: **{total}/40**\nPush subscriptions: **{push}/{total}**\n"
+            f"Channels: **{total}/{MAX_CHANNELS}**\nPush subscriptions: **{push}/{total}**\n"
             f"Feeds reached in the last 3 min: **{feeds}/{total}**\n"
             f"Alert channel: {f'<#{destination}>' if destination else 'Unset'}\n"
             f"Queued alerts: **{pending}**\nYouTube API: {api_status}\n"
-            f"Last {len(recent)} deliveries: {timing}",
+            f"Last {len(recent)} deliveries: {timing}\n"
+            f"Within 20 seconds of event: **{under20}/{len(recent)}**\n"
+            f"Within 20 seconds after detection/start: **{processing20}/{len(recent)}**\n"
+            f"Oldest queued alert: **{age}s** · Pending lookups: **{waiting}**\n"
+            f"Upload reconciliation in last hour: **{audits}/{total}**\n"
+            f"API requests this Pacific day: **{used['value'] if used else 0}/{API_DAILY_BUDGET}**",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @youtube.command(name="clear-queue", description="Discard pending alerts and skip events from before now")
+    async def clear_queue(interaction: discord.Interaction):
+        removed = monitor.clear_queue()
+        await interaction.response.send_message(
+            f"Cleared **{removed}** queued alerts. Tracking continues for new events.",
+            ephemeral=True,
         )
 
     @youtube.command(description="Send a test message to the configured alert channel")
@@ -504,8 +673,8 @@ async def main():
     guild_id = int(required("DISCORD_GUILD_ID"))
     api_key = required("YOUTUBE_API_KEY")
     database = os.environ.get("DATABASE_PATH", "/data/youtube-alerts.sqlite3")
-    timeout = aiohttp.ClientTimeout(total=12)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    timeout = aiohttp.ClientTimeout(total=6)
+    async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(limit=64, limit_per_host=24)) as session:
         monitor = Monitor(database, session, api_key, public_url, secret)
         client = make_client(monitor, guild_id)
         app = web.Application(client_max_size=256 * 1024)
@@ -522,6 +691,8 @@ async def main():
             async with client, asyncio.TaskGroup() as tasks:
                 tasks.create_task(client.start(token))
                 tasks.create_task(monitor.discover())
+                tasks.create_task(monitor.subscriptions())
+                tasks.create_task(monitor.audit())
                 tasks.create_task(monitor.enrich())
                 tasks.create_task(monitor.deliver(client))
         finally:
