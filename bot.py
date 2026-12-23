@@ -1,6 +1,7 @@
 """Single-server Discord bot for public YouTube uploads and live starts."""
 
 import asyncio
+import io
 import hashlib
 import hmac
 import logging
@@ -177,6 +178,80 @@ class Monitor:
             raise RuntimeError("Shared project daily API budget exhausted; waiting for Pacific reset")
         return used
 
+    async def usage_report(self):
+        from datetime import timedelta
+        now = time.time()
+        pacific = datetime.fromtimestamp(now, ZoneInfo("America/Los_Angeles"))
+        day = pacific.date().isoformat()
+        reset = datetime.combine(pacific.date()+timedelta(days=1), datetime.min.time(), pacific.tzinfo)
+        reset_seconds = max(0, int(reset.timestamp()-now))
+        key = f"ytquota:{self.quota_group}:{day}"
+        try:
+            raw_used, blocked = await self.quota.mget(key, key+":blocked")
+            if raw_used is None:
+                shared = "New Pacific day; no shared reservations yet"
+                remaining = API_DAILY_BUDGET
+            else:
+                used = int(raw_used)
+                remaining = max(0, API_DAILY_BUDGET-used)
+                shared = f"{used:,}/{API_DAILY_BUDGET:,} reserved; {remaining:,} remaining"
+            shared += f"; Google quota-block flag: {'YES' if blocked else 'no'}"
+            if blocked:
+                remaining = 0
+            capacity = f"{remaining:,} more one-unit API requests allowed by tracker"
+        except (redis.RedisError, ValueError, TypeError):
+            shared = "UNAVAILABLE — Redis read failed; API calls fail closed"
+            capacity = "Unknown; cannot safely authorize API calls"
+        def setting(name, default="0"):
+            row = self.sql("SELECT value FROM settings WHERE key=?", name).fetchone()
+            return row["value"] if row else default
+        local = setting("api_used") if setting("api_day", "") == day else "0"
+        total, push, feeds, audits = self.sql(
+            "SELECT count(*), count(CASE WHEN lease>? THEN 1 END), "
+            "count(CASE WHEN feed_ok>? THEN 1 END), count(CASE WHEN audit_ok>? THEN 1 END) FROM channels",
+            now, now-180, now-3600,
+        ).fetchone()
+        pending, oldest, retries = self.sql(
+            "SELECT count(*), min(queued), count(CASE WHEN attempts>0 THEN 1 END) FROM outbox WHERE sent IS NULL"
+        ).fetchone()
+        lookups = self.sql("SELECT count(*) FROM videos WHERE due IS NOT NULL AND expires>=?", now).fetchone()[0]
+        recent = self.sql("SELECT sent-event_time FROM outbox WHERE sent IS NOT NULL ORDER BY sent DESC LIMIT 100").fetchall()
+        latencies = sorted(max(0, row[0]) for row in recent)
+        latency = "No recorded deliveries" if not latencies else (
+            f"{sum(x<=20 for x in latencies)}/{len(latencies)} within 20s; "
+            f"p95 {latencies[max(0, (95*len(latencies)+99)//100-1)]:.1f}s; max {latencies[-1]:.1f}s"
+        )
+        methods = self.sql("SELECT key,value FROM settings WHERE key LIKE ? ORDER BY key", f"method:{day}:%").fetchall()
+        method_text = ", ".join(f"{r['key'].rsplit(':',1)[-1]}={r['value']}" for r in methods) or "None recorded since this update"
+        lines = [
+            f"YouTube tracker diagnostic report — /{COMMAND_GROUP}",
+            f"Generated UTC: {datetime.fromtimestamp(now, ZoneInfo('UTC')).isoformat(timespec='seconds')}",
+            f"Pacific quota day: {day}",
+            f"Reset UTC: {reset.astimezone(ZoneInfo('UTC')).isoformat(timespec='seconds')}",
+            f"Reset in: {reset_seconds//3600}h {(reset_seconds%3600)//60}m",
+            "", "SHARED QUOTA (all updated bots using this Redis/group)",
+            f"Group: {self.quota_group}", f"Budget: {shared}", f"Capacity: {capacity}",
+            "This is tracker accounting, NOT Google's live quota usage.",
+            "Reservations include failed requests and may include the initial deployment-day hold.",
+            "Unrelated clients and old bot versions are not counted here.",
+            "", "THIS BOT", f"Alerts: {'PAUSED' if self.paused() else 'ACTIVE'}",
+            f"Tracked channels: {total}/{MAX_CHANNELS}",
+            f"Destination configured: {'yes' if self.destination() else 'NO'}",
+            f"Local API reservations today: {local}",
+            f"Endpoint requests today (recorded since usage update): {method_text}",
+            f"Active push subscriptions: {push}/{total}",
+            f"Feeds successful in last 3 minutes: {feeds}/{total}",
+            f"Reconciliation successful in last hour: {audits}/{total}",
+            f"Queued alerts: {pending}; oldest: {int(max(0,now-oldest)) if oldest else 0}s; retrying: {retries}",
+            f"Pending unexpired metadata lookups: {lookups}",
+            f"Historical last 100 deliveries: {latency}",
+            f"Last API error (may be historical): {self.api_error or 'None since startup'}",
+            f"Last reconciliation error: {self.audit_error or 'None since startup'}",
+            "", "No API keys, bot tokens, Redis credentials or push secrets included.",
+            "Usage reporting does not call YouTube or reserve API quota.",
+        ]
+        return "\n".join(lines)
+
     def sql(self, query, *params):
         return self.db.execute(query, params)
 
@@ -209,6 +284,9 @@ class Monitor:
         await self.reserve_api(background)
         if background and self.paused():
             raise RuntimeError("Background API work paused")
+        day = datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        with self.db:
+            self.sql("INSERT INTO settings(key,value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1", f"method:{day}:{resource}")
         async with self.http.get(
             f"https://www.googleapis.com/youtube/v3/{resource}",
             params=params, headers={"x-goog-api-key": self.api_key},
@@ -793,6 +871,19 @@ def make_client(monitor, guild_id):
             f"This bot API reservations this Pacific day: **{used['value'] if used else 0}/{API_DAILY_BUDGET}**",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @youtube.command(description="Get a shareable quota and monitoring diagnostic report")
+    async def usage(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        report = await monitor.usage_report()
+        await interaction.followup.send(
+            "\n".join(report.splitlines()[2:5] + report.splitlines()[8:10]) +
+            "\nFull report attached—send me the text file. Tracker accounting, not Google's live meter.",
+            file=discord.File(io.BytesIO(report.encode("utf-8")), filename=f"{COMMAND_GROUP}-usage.txt"),
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    youtube.add_command(app_commands.Command(name="quota", description="Get shared quota and monitoring diagnostics", callback=usage.callback))
 
     @youtube.command(description="Pause alerts and discard the backlog while you are away")
     async def pause(interaction: discord.Interaction):
