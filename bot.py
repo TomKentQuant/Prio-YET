@@ -30,7 +30,7 @@ NS = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/s
 DAY = 86400
 COMMAND_GROUP = os.environ.get("COMMAND_GROUP", "youtube")
 MAX_CHANNELS = int(os.environ.get("MAX_CHANNELS", "100"))
-if not re.fullmatch(r"[a-z0-9_-]{1,32}", COMMAND_GROUP) or not 1 <= MAX_CHANNELS <= 100:
+if not re.fullmatch(r"[a-z0-9_-]{1,32}", COMMAND_GROUP) or not 1 <= MAX_CHANNELS <= 150:
     raise ValueError("Invalid COMMAND_GROUP or MAX_CHANNELS")
 FEED_INTERVAL = 10
 API_DAILY_BUDGET = 9500
