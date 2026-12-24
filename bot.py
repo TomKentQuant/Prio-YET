@@ -145,7 +145,6 @@ class Monitor:
         self.delivery_wake = asyncio.Event()
         self.last_api_ok = 0
         self.api_error = ""
-        self.audit_error = ""
 
     async def init_shared_quota(self):
         url = os.environ.get("REDIS_URL", "")
@@ -206,10 +205,10 @@ class Monitor:
             row = self.sql("SELECT value FROM settings WHERE key=?", name).fetchone()
             return row["value"] if row else default
         local = setting("api_used") if setting("api_day", "") == day else "0"
-        total, push, feeds, audits = self.sql(
+        total, push, feeds = self.sql(
             "SELECT count(*), count(CASE WHEN lease>? THEN 1 END), "
-            "count(CASE WHEN feed_ok>? THEN 1 END), count(CASE WHEN audit_ok>? THEN 1 END) FROM channels",
-            now, now-180, now-3600,
+            "count(CASE WHEN feed_ok>? THEN 1 END) FROM channels",
+            now, now-180,
         ).fetchone()
         pending, oldest, retries = self.sql(
             "SELECT count(*), min(queued), count(CASE WHEN attempts>0 THEN 1 END) FROM outbox WHERE sent IS NULL"
@@ -236,17 +235,16 @@ class Monitor:
             "Unrelated clients and old bot versions are not counted here.",
             "", "THIS BOT", f"Alerts: {'PAUSED' if self.paused() else 'ACTIVE'}",
             f"Tracked channels: {total}/{MAX_CHANNELS}",
+            "Scheduled playlist recovery checks: DISABLED (feed/push active when unpaused)",
             f"Destination configured: {'yes' if self.destination() else 'NO'}",
             f"Local API reservations today: {local}",
             f"Endpoint requests today (recorded since usage update): {method_text}",
             f"Active push subscriptions: {push}/{total}",
             f"Feeds successful in last 3 minutes: {feeds}/{total}",
-            f"Reconciliation successful in last hour: {audits}/{total}",
             f"Queued alerts: {pending}; oldest: {int(max(0,now-oldest)) if oldest else 0}s; retrying: {retries}",
             f"Pending unexpired metadata lookups: {lookups}",
             f"Historical last 100 deliveries: {latency}",
             f"Last API error (may be historical): {self.api_error or 'None since startup'}",
-            f"Last reconciliation error: {self.audit_error or 'None since startup'}",
             "", "No API keys, bot tokens, Redis credentials or push secrets included.",
             "Usage reporting does not call YouTube or reserve API quota.",
         ]
@@ -464,55 +462,6 @@ class Monitor:
                     self.sql("UPDATE channels SET next_sub=? WHERE id=?", now+60, row["id"])
             await asyncio.gather(*(self.subscribe(row["id"]) for row in rows))
             await asyncio.sleep(1)
-
-    async def audit(self):
-        # Independent API reconciliation catches uploads absent from push and RSS.
-        while True:
-            if self.paused():
-                await asyncio.sleep(1)
-                continue
-            row = self.sql(
-                "SELECT id, uploads FROM channels WHERE next_audit<=? ORDER BY next_audit LIMIT 1",
-                time.time(),
-            ).fetchone()
-            if row is None:
-                await asyncio.sleep(1)
-                continue
-            channel = row["id"]
-            try:
-                uploads = row["uploads"]
-                if not uploads:
-                    items = await self.api("channels", background=True, part="contentDetails", id=channel)
-                    if not items:
-                        raise RuntimeError("Channel unavailable")
-                    uploads = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
-                items = await self.api(
-                    "playlistItems", background=True, part="contentDetails", playlistId=uploads, maxResults=50
-                )
-                now = time.time()
-                with self.db:
-                    for item in items:
-                        details = item["contentDetails"]
-                        video_id = details.get("videoId", "")
-                        if VIDEO.fullmatch(video_id):
-                            self.sql(
-                                "INSERT OR IGNORE INTO videos VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                video_id, channel, now, now, now+DAY, "audit", 0,
-                            )
-                    self.sql(
-                        "UPDATE channels SET uploads=?, next_audit=?, audit_ok=? WHERE id=?",
-                        uploads, now+1800, now, channel,
-                    )
-                self.audit_error = ""
-                self.wake.set()
-            except (aiohttp.ClientError, TimeoutError, RuntimeError, KeyError) as error:
-                self.api_error = str(error) if isinstance(error, RuntimeError) else type(error).__name__
-                self.audit_error = self.api_error
-                LOG.warning("Upload reconciliation failed for %s: %s", channel, self.api_error)
-                with self.db:
-                    self.sql("UPDATE channels SET next_audit=? WHERE id=?", time.time()+900, channel)
-            # Spread 100 channels over the reconciliation interval.
-            await asyncio.sleep(18)
 
     def apply_details(self, requested, items, now):
         indexed = {item["id"]: item for item in items}
@@ -850,7 +799,6 @@ def make_client(monitor, guild_id):
         used = monitor.sql("SELECT value FROM settings WHERE key='api_used'").fetchone()
         oldest = monitor.sql("SELECT min(queued) FROM outbox WHERE sent IS NULL").fetchone()[0]
         age = int(max(0, now-oldest)) if oldest else 0
-        audits = monitor.sql("SELECT count(*) FROM channels WHERE audit_ok>?", now-3600).fetchone()[0]
         waiting = monitor.sql("SELECT count(*) FROM videos WHERE due IS NOT NULL").fetchone()[0]
         destination = monitor.destination()
         timing = f"{within_target}/{len(recent)} within 2 minutes" if recent else "No alerts sent yet"
@@ -865,9 +813,8 @@ def make_client(monitor, guild_id):
             f"Within 20 seconds of event: **{under20}/{len(recent)}**\n"
             f"Within 20 seconds after detection/start: **{processing20}/{len(recent)}**\n"
             f"Oldest queued alert: **{age}s** · Pending lookups: **{waiting}**\n"
-            f"Last reconciliation error: {monitor.audit_error or 'None since startup'}\n"
             f"Shared quota: **enabled; 9,500/day across updated bots**\n"
-            f"Upload reconciliation in last hour: **{audits}/{total}**\n"
+            "Scheduled playlist recovery checks: **DISABLED**\n"
             f"This bot API reservations this Pacific day: **{used['value'] if used else 0}/{API_DAILY_BUDGET}**",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -980,7 +927,6 @@ async def main():
                 tasks.create_task(client.start(token))
                 tasks.create_task(monitor.discover())
                 tasks.create_task(monitor.subscriptions())
-                tasks.create_task(monitor.audit())
                 tasks.create_task(monitor.enrich())
                 tasks.create_task(monitor.deliver(client))
         finally:
