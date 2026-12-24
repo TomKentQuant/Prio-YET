@@ -99,6 +99,25 @@ def channel_filter(value):
     raise ValueError("Use a YouTube channel link, @handle, or channel ID.")
 
 
+def parse_remove_channels(value):
+    entries = [entry for entry in re.split(r"[\s,]+", value.strip()) if entry]
+    if not entries or len(entries) > 300:
+        raise ValueError("Paste 1 to 150 channel IDs or /channel/ URLs, separated by spaces, commas or newlines.")
+    ids = []
+    for entry in entries:
+        try:
+            parsed = channel_filter(entry)
+        except ValueError:
+            raise ValueError("Invalid channel input: " + entry[:100]) from None
+        if "id" not in parsed:
+            raise ValueError("Use channel IDs or /channel/ URLs, not @handles or names. Copy IDs from this bot's list.")
+        ids.append(parsed["id"])
+    unique = list(dict.fromkeys(ids))
+    if len(unique) > 150:
+        raise ValueError("Remove at most 150 distinct channels per batch.")
+    return unique, len(ids) - len(unique)
+
+
 class Monitor:
     def __init__(self, database, session, api_key, public_url, secret):
         Path(database).parent.mkdir(parents=True, exist_ok=True)
@@ -252,6 +271,22 @@ class Monitor:
 
     def sql(self, query, *params):
         return self.db.execute(query, params)
+
+    def bulk_remove_channels(self, ids, confirm=False):
+        if not ids or len(ids) > 150 or any(not CHANNEL.fullmatch(cid) for cid in ids):
+            raise ValueError("Expected 1 to 150 valid channel IDs.")
+        ids = list(dict.fromkeys(ids))
+        placeholders = ",".join("?" for _ in ids)
+        with self.db:
+            rows = self.sql(
+                f"SELECT id, name FROM channels WHERE id IN ({placeholders})", *ids
+            ).fetchall()
+            by_id = {row["id"]: row for row in rows}
+            matched = [by_id[cid] for cid in ids if cid in by_id]
+            missing = [cid for cid in ids if cid not in by_id]
+            if confirm:
+                self.sql(f"DELETE FROM channels WHERE id IN ({placeholders})", *ids)
+        return matched, missing
 
     async def reserve_api(self, background=False):
         # Persist the Pacific-day budget so restarts cannot reset quota accounting.
@@ -764,6 +799,52 @@ def make_client(monitor, guild_id):
         await interaction.response.send_message(
             f"Channel removed." if removed else f"Channel ID wasn't found. Copy it from /{COMMAND_GROUP} list.",
             ephemeral=True,
+        )
+
+    @youtube.command(name="bulk-remove", description="Preview or remove multiple tracked channels")
+    @app_commands.describe(
+        channels="Paste channel IDs or /channel/ URLs, separated by spaces, commas or newlines",
+        confirm="False previews only. True removes the listed channels from THIS bot.",
+    )
+    async def bulk_remove(interaction: discord.Interaction, channels: str, confirm: bool = False):
+        try:
+            ids, duplicates = parse_remove_channels(channels)
+        except ValueError as error:
+            await interaction.response.send_message(
+                str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            matched, missing = monitor.bulk_remove_channels(ids, confirm=confirm)
+        except sqlite3.Error:
+            LOG.exception("Bulk channel removal failed; transaction rolled back")
+            await interaction.followup.send(
+                "Database operation failed. No changes from this batch were committed. Retry after checking Railway logs.",
+                ephemeral=True,
+            )
+            return
+        total = monitor.sql("SELECT count(*) FROM channels").fetchone()[0]
+        action = "Removed" if confirm else "Would remove"
+        message = (
+            f"**{action} {len(matched)}** from /{COMMAND_GROUP}"
+            f" · Not tracked **{len(missing)}** · Repeated inputs **{duplicates}**"
+            f"\nTracking **{total}/{MAX_CHANNELS}** channels."
+        )
+        if not confirm:
+            message += f"\nPreview only: nothing changed. Run /{COMMAND_GROUP} bulk-remove with the same IDs and confirm: True to remove them."
+        else:
+            message += "\nOnly this bot's watchlist was changed."
+        report = [action + f" from /{COMMAND_GROUP}:"]
+        report.extend(f"{row['name']} — {row['id']}" for row in matched)
+        if missing:
+            report.extend(["", "Not tracked on this bot:", *missing])
+        await interaction.followup.send(
+            message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            file=discord.File(
+                io.BytesIO("\n".join(report).encode("utf-8")),
+                filename=f"{COMMAND_GROUP}-bulk-remove-results.txt",
+            ),
         )
 
     @youtube.command(name="list", description="Show the tracked YouTube channels")
